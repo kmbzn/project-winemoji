@@ -1,5 +1,8 @@
 import os
-import subprocess
+import csv
+import tempfile
+from contextlib import ExitStack
+from copy import deepcopy
 from fontTools.ttLib import TTFont
 from fontTools.merge import Merger
 from fontTools.ttLib.tables._c_m_a_p import cmap_format_4, cmap_format_12
@@ -24,11 +27,78 @@ def get_priority(cp):
     if 0x10000 <= cp < 0x20000: return 100
     return 0
 
+def get_collision_groups(cmap):
+    groups = {}
+    for cp in cmap:
+        if 0x10000 <= cp < 0x20000 and get_priority(cp) > 0:
+            groups.setdefault(0xDC00 + (cp - 0x10000) % 0x400, []).append(cp)
+    return {low: sorted(cps) for low, cps in sorted(groups.items())}
+
+def load_selections():
+    # Headerless, single-column CSV: a 16-bit hex offset from U+10000.
+    # The low surrogate is derived from its bottom 10 bits, so storing it is redundant.
+    path = os.path.join(os.path.dirname(__file__), 'assets', 'emoji-selections.csv')
+    selections = {}
+    with open(path, encoding='ascii', newline='') as source:
+        for line, row in enumerate(csv.reader(source), 1):
+            if len(row) != 1 or len(row[0]) != 4:
+                raise ValueError(f'{path}:{line}: expected one 4-digit hex offset')
+            offset = int(row[0], 16)
+            if not 0 <= offset <= 0xFFFF:
+                raise ValueError(f'{path}:{line}: offset outside Plane 1')
+            low = 0xDC00 + (offset & 0x3FF)
+            if low in selections:
+                raise ValueError(f'{path}:{line}: duplicate low surrogate U+{low:04X}')
+            selections[low] = 0x10000 + offset
+    return selections
+
+def ensure_truetype(font):
+    """Convert static CFF outlines to quadratic TrueType outlines for GDI merging."""
+    if 'glyf' in font:
+        return False
+    if 'CFF ' not in font or 'fvar' in font:
+        raise ValueError('Unsupported outline format: use a static TTF or CFF OTF font.')
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.cu2quPen import Cu2QuPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    glyph_set = font.getGlyphSet()
+    glyphs = {}
+    for name in font.getGlyphOrder():
+        pen = TTGlyphPen(glyph_set)
+        glyph_set[name].draw(Cu2QuPen(pen, max_err=font['head'].unitsPerEm / 1000))
+        glyphs[name] = pen.glyph()
+    del font['CFF ']
+    font.sfntVersion = '\x00\x01\x00\x00'
+    builder = FontBuilder(font=font)
+    builder.isTTF = True
+    builder.setupGlyf(glyphs)
+    builder.setupMaxp()
+    font['post'].formatType = 2.0
+    font['post'].extraNames = []
+    font['post'].mapping = {}
+    return True
+
+
 def process_fonts(base_font_path, emoji_font_path, output_path, progress_callback=None):
+    # Isolate simultaneous builds and keep any existing output intact on failure.
+    output_path = os.path.abspath(output_path)
+    with ExitStack() as resources:
+        temp_dir = resources.enter_context(tempfile.TemporaryDirectory(
+            prefix='.winemoji-', dir=os.path.dirname(output_path)))
+        _process_fonts(base_font_path, emoji_font_path, output_path,
+                       progress_callback, temp_dir, resources)
+
+
+def _process_fonts(base_font_path, emoji_font_path, output_path,
+                   progress_callback, temp_dir, resources):
     if progress_callback: progress_callback("[1/4] Reading base and emoji fonts...")
     
-    emoji_font = TTFont(emoji_font_path)
-    base_font = TTFont(base_font_path)
+    emoji_font = resources.enter_context(TTFont(emoji_font_path))
+    base_font = resources.enter_context(TTFont(base_font_path))
+    if ensure_truetype(base_font):
+        base_font_path = os.path.join(temp_dir, 'base.ttf')
+        base_font.save(base_font_path)
+    ensure_truetype(emoji_font)
     
     # We want to extract the glyph mapping from the emoji font.
     cmap = emoji_font.getBestCmap()
@@ -44,10 +114,23 @@ def process_fonts(base_font_path, emoji_font_path, output_path, progress_callbac
         target_low = 0xDC00 + (cp - 0x10000) % 0x400
         if target_low not in migration_plan or priority > migration_plan[target_low][0]:
             migration_plan[target_low] = (priority, glyphname)
+
+    # Only replace the legacy low-surrogate slot; keep every original codepoint.
+    groups = get_collision_groups(cmap)
+    for low, cp in load_selections().items():
+        if cp in groups.get(low, []):
+            migration_plan[low] = (get_priority(cp), cmap[cp])
             
     if progress_callback: progress_callback(f"[2/4] Remapping {len(migration_plan)} emojis to Low Surrogate area...")
     
     new_cmap = {}
+    # BMP emojis (including U+2764 HEART) need no surrogate remapping.
+    # Preserve existing base-font symbols when they already cover a codepoint.
+    base_cmap = base_font.getBestCmap() or {}
+    for cp, glyphname in cmap.items():
+        if 0xA0 <= cp < 0xD800 or 0xE000 <= cp <= 0xFFFF:
+            if cp not in base_cmap:
+                new_cmap[cp] = glyphname
     
     # 1. Plane 1 오리지널 코드포인트와 Low Surrogate 코드포인트 모두 매핑 (GSUB 리거처 및 최신 엔진 호환성)
     for target_low, (priority, glyphname) in migration_plan.items():
@@ -134,22 +217,10 @@ def process_fonts(base_font_path, emoji_font_path, output_path, progress_callbac
     emoji_upem = emoji_font['head'].unitsPerEm
     if base_upem != emoji_upem:
         if progress_callback: progress_callback(f"Scaling UPEM from {emoji_upem} to {base_upem}...")
-        upem_scale = base_upem / emoji_upem
-        for glyph_name in emoji_font['glyf'].keys():
-            glyph = emoji_font['glyf'][glyph_name]
-            glyph.expand(emoji_font['glyf'])
-            if hasattr(glyph, "coordinates"):
-                for i in range(len(glyph.coordinates)):
-                    x, y = glyph.coordinates[i]
-                    glyph.coordinates[i] = (int(x * upem_scale), int(y * upem_scale))
-        for glyph_name in emoji_font['hmtx'].metrics.keys():
-            adv, lsb = emoji_font['hmtx'].metrics[glyph_name]
-            emoji_font['hmtx'].metrics[glyph_name] = (int(adv * upem_scale), int(lsb * upem_scale))
-        emoji_font['head'].unitsPerEm = base_upem
-            
-    import tempfile
-    temp_dir = tempfile.gettempdir()
-    temp_emoji = os.path.join(temp_dir, os.path.basename(output_path) + ".emoji.ttf")
+        from fontTools.ttLib.scaleUpem import scale_upem
+        scale_upem(emoji_font, base_upem)
+
+    temp_emoji = os.path.join(temp_dir, 'emoji.ttf')
     emoji_font.save(temp_emoji)
     emoji_font.close()
     
@@ -165,7 +236,7 @@ def process_fonts(base_font_path, emoji_font_path, output_path, progress_callbac
     except Exception as e:
         if progress_callback: progress_callback(f"GSUB merge conflict detected with this font ({type(e).__name__}). Retrying without emoji ligatures...")
         # Fallback: Delete GSUB and GDEF from emoji_font, save again, and merge
-        emoji_font = TTFont(temp_emoji)
+        emoji_font = resources.enter_context(TTFont(temp_emoji))
         for t in ['GSUB', 'GDEF']:
             if t in emoji_font:
                 del emoji_font[t]
@@ -177,21 +248,21 @@ def process_fonts(base_font_path, emoji_font_path, output_path, progress_callbac
     
     # --- [BUG FIX] Restore Vertical Metrics ---
     # fontTools.merge가 메트릭스를 최대값으로 덮어씌우는 것을 방지하고 Base Font의 원본 레이아웃을 100% 보존
-    original_base = TTFont(base_font_path)
+    resources.enter_context(merged_font)
+    original_base = base_font
     if 'hhea' in original_base and 'hhea' in merged_font:
-        merged_font['hhea'] = original_base['hhea']
+        merged_font['hhea'] = deepcopy(original_base['hhea'])
     if 'OS/2' in original_base and 'OS/2' in merged_font:
-        merged_font['OS/2'] = original_base['OS/2']
+        merged_font['OS/2'] = deepcopy(original_base['OS/2'])
         # 카카오톡(Windows GDI)에서 폰트가 숨겨지거나 비활성화(회색) 처리되는 것을 방지하기 위해 필수 코드페이지 강제 할당
         # Bit 0: Latin 1 (필수 안하면 숨겨짐), Bit 19: Korean Wansung (필수 안하면 회색 처리)
         merged_font['OS/2'].ulCodePageRange1 |= (1 << 0) | (1 << 19)
-    original_base.close()
     # ------------------------------------------
     
     # Add Winemoji to the name records
     if 'name' in merged_font:
         for record in merged_font['name'].names:
-            if record.nameID in (1, 3, 4, 6): 
+            if record.nameID in (1, 3, 4, 6, 16, 18, 21):
                 try:
                     string = record.toUnicode()
                     if "Winemoji" not in string:
@@ -211,46 +282,31 @@ def process_fonts(base_font_path, emoji_font_path, output_path, progress_callbac
                 except UnicodeDecodeError:
                     pass
                 
-    temp_merged = os.path.join(temp_dir, os.path.basename(output_path) + ".merged.ttf")
-    merged_font.save(temp_merged)
-    merged_font.close()
-    base_font.close()
-    
-    if os.path.exists(temp_emoji): os.remove(temp_emoji)
-    
     if progress_callback: progress_callback("[4/4] Optimizing and subsetting final font...")
-    
-    cmd = [
-        "pyftsubset",
-        temp_merged,
-        "--output-file=" + output_path,
-        "--unicodes=*",
-        "--layout-features=*",
-        "--glyph-names",
-        "--symbol-cmap",
-        "--legacy-cmap",
-        "--notdef-glyph",
-        "--notdef-outline",
-        "--recommended-glyphs",
-        "--name-IDs=*",
-        "--name-legacy",
-        "--name-languages=*"
-    ]
-    
-    # Run pyftsubset
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
-    # --- [BUG FIX] Force essential Code Page Bits for Windows GDI (After pyftsubset) ---
-    # pyftsubset가 OS/2 테이블을 임의로 재계산하여 비트를 날려버리는 것을 방지하기 위해 최종 파일에 다시 적용
-    final_font = TTFont(output_path)
-    if 'OS/2' in final_font:
-        final_font['OS/2'].ulCodePageRange1 |= (1 << 0) | (1 << 19)
-        final_font.save(output_path)
-    final_font.close()
-    # -----------------------------------------------------------------------------------
-    
-    if os.path.exists(temp_merged): os.remove(temp_merged)
-        
+    # Subset in memory: avoid a subprocess, intermediate save, and extra reloads.
+    from fontTools.subset import Options as SubsetOptions, Subsetter
+    options = SubsetOptions()
+    options.layout_features = ['*']
+    options.glyph_names = True
+    options.symbol_cmap = True
+    options.legacy_cmap = True
+    options.notdef_outline = True
+    options.recommended_glyphs = True
+    options.name_IDs = ['*']
+    options.name_legacy = True
+    options.name_languages = ['*']
+    subsetter = Subsetter(options=options)
+    subsetter.populate(unicodes=list(merged_font.getBestCmap()))
+    subsetter.subset(merged_font)
+    if 'OS/2' in merged_font:
+        merged_font['OS/2'].ulCodePageRange1 |= (1 << 0) | (1 << 19)
+    staged_output = os.path.join(temp_dir, 'output.ttf')
+    merged_font.save(staged_output)
+    # Reopen before publishing, so serialization failures cannot replace a good font.
+    with TTFont(staged_output) as check:
+        check.ensureDecompiled()
+    os.replace(staged_output, output_path)
+
     if progress_callback: progress_callback(f"Build completed successfully: {output_path}")
 
 def build_winemoji(base_font_path, emoji_font_path, output_path, progress_callback=None):
