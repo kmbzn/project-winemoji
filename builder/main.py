@@ -10,7 +10,7 @@ GLib.set_prgname('winemoji')
 
 class WinemojiApp(Gtk.Window):
     def __init__(self):
-        super().__init__(title="Winemoji Builder")
+        super().__init__(title="Winemoji")
         self.set_default_size(600, 480)
         self.set_position(Gtk.WindowPosition.CENTER)
         
@@ -40,7 +40,7 @@ class WinemojiApp(Gtk.Window):
         # HeaderBar for true Ubuntu Native Look
         hb = Gtk.HeaderBar()
         hb.set_show_close_button(True)
-        hb.props.title = "Winemoji Builder"
+        hb.props.title = "Winemoji"
         self.set_titlebar(hb)
 
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=15)

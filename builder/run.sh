@@ -10,7 +10,7 @@ echo "Registering desktop shortcut..."
 mkdir -p "$HOME/.local/share/applications"
 cat << EOL > "$DESKTOP_FILE"
 [Desktop Entry]
-Name=Winemoji Builder
+Name=Winemoji
 Exec=$(pwd)/run.sh
 Icon=$(pwd)/assets/logo.png
 Terminal=false
@@ -42,5 +42,5 @@ echo "Checking requirements..."
 pip install -r requirements.txt --quiet
 
 # Run the application
-echo "Starting Winemoji Builder..."
+echo "Starting Winemoji..."
 python3 main.py
