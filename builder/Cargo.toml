@@ -1,0 +1,23 @@
+[package]
+name = "winemoji"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fontoxide = { version = "=0.2.0", default-features = false, features = ["merge", "subset", "cu2qu"] }
+fontoxide-ttlib = { version = "=0.2.0", default-features = false }
+fontoxide-merge = "=0.2.0"
+fontoxide-subset = "=0.2.0"
+indexmap = "2"
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

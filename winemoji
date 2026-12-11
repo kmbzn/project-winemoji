@@ -39,16 +39,4 @@ if [ "$1" == "--install" ]; then
     install_cli
 fi
 
-# Ensure python virtual environment and requirements are satisfied
-if [ ! -d "$BUILDER_DIR/.venv" ]; then
-    echo "[*] Creating virtual environment..."
-    python3 -m venv --system-site-packages "$BUILDER_DIR/.venv"
-    source "$BUILDER_DIR/.venv/bin/activate"
-    echo "[*] Installing dependencies..."
-    pip install -r "$BUILDER_DIR/requirements.txt" --quiet
-else
-    source "$BUILDER_DIR/.venv/bin/activate"
-fi
-
-# Run python CLI script
-python3 "$BUILDER_DIR/cli.py" "$@"
+exec "$BUILDER_DIR/launch.sh" "$@"

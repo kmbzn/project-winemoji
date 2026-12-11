@@ -196,7 +196,7 @@ Winemoji Builder resolves emoji rendering errors in Wine environments (such as K
   - To prevent rendering ghost remnants from High Surrogate characters, a transparent glyph with 0 advance width is generated to override them, fixing the issue of unexpected blank spaces appearing next to emojis.
 - **Auto-Scaling & Fallback System**
   - Detects the base font resolution (UPEM) and automatically scales all vector coordinates of the emoji font to match.
-  - If an error occurs due to `fontTools` limitations during font merging, the system automatically isolates the problematic table and falls back gracefully.
+  - If an error occurs during font merging, the system automatically isolates the problematic table and falls back gracefully.
 
 ## Environment & Specifications
 
@@ -206,7 +206,7 @@ Winemoji Builder resolves emoji rendering errors in Wine environments (such as K
 | **OS** | `Ubuntu 24.04 LTS` |
 | **Desktop** | `GNOME 46.0` |
 | **Wine** | `Wine 11.0` |
-| **Python** | `Python 3.12.3` |
+| **Rust** | `1.100+` |
 
 ## License
 
